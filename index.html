@@ -1,0 +1,996 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Liftoff</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: #05060f;
+    overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-tap-highlight-color: transparent;
+    touch-action: none;
+  }
+  #wrap {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #05060f;
+  }
+  canvas {
+    display: block;
+    background: #0b1030;
+    image-rendering: auto;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="960" height="540"></canvas>
+</div>
+<script>
+"use strict";
+(function () {
+  // ---------------------------------------------------------------------------
+  // Setup: canvas, logical size, letterbox scaling
+  // ---------------------------------------------------------------------------
+  const canvas = document.getElementById("game");
+  const ctx = canvas.getContext("2d");
+  const W = 960;   // logical width
+  const H = 540;   // logical height
+
+  // Scaling state (logical -> device pixels), used to map pointer coordinates back.
+  let scale = 1, offsetX = 0, offsetY = 0;
+
+  function resize() {
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    // Fit W x H into the viewport preserving aspect ratio.
+    scale = Math.min(vw / W, vh / H);
+    const dw = Math.round(W * scale);
+    const dh = Math.round(H * scale);
+    // Use CSS size for the letterbox; keep the backing store crisp with DPR.
+    const dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+    canvas.style.width = dw + "px";
+    canvas.style.height = dh + "px";
+    canvas.width = Math.round(dw * dpr);
+    canvas.height = Math.round(dh * dpr);
+    // Reset transform: scale logical coords -> device pixels.
+    ctx.setTransform(dpr * scale, 0, 0, dpr * scale, 0, 0);
+    // Record where the drawn canvas sits so we can convert pointer coords.
+    const rect = canvas.getBoundingClientRect();
+    offsetX = rect.left;
+    offsetY = rect.top;
+  }
+  window.addEventListener("resize", resize);
+  window.addEventListener("orientationchange", resize);
+
+  // Convert a client (screen) point to logical game coordinates.
+  function toLogical(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    const x = (clientX - rect.left) / (rect.width) * W;
+    const y = (clientY - rect.top) / (rect.height) * H;
+    return { x, y };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Input state
+  // ---------------------------------------------------------------------------
+  const input = {
+    left: false,
+    right: false,
+    jump: false,       // held
+    jumpPressed: false // edge (consumed by physics)
+  };
+  // Track which source set each direction so releasing one doesn't clobber another.
+  const keyLeft = { k: false, b: false };
+  const keyRight = { k: false, b: false };
+  const keyJump = { k: false, b: false };
+
+  function syncInput() {
+    input.left = keyLeft.k || keyLeft.b;
+    input.right = keyRight.k || keyRight.b;
+    const j = keyJump.k || keyJump.b;
+    if (j && !input.jump) input.jumpPressed = true;
+    input.jump = j;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Game constants / physics tuning
+  // ---------------------------------------------------------------------------
+  const GRAVITY = 0.62;
+  const TERMINAL = 14;
+  const MOVE_ACCEL = 0.9;
+  const FRICTION = 0.78;
+  const JUMP_V = 13.4;          // identical for both characters
+  const COYOTE_FRAMES = 6;      // frames of grace after leaving ground
+  const INVULN_FRAMES = 90;     // ~1.5s invulnerability after a hit
+
+  // Character definitions.
+  const CHARS = {
+    astro: { name: "Astro", maxSpeed: 5.0, halfW: 15, halfH: 22 },
+    codey: { name: "Codey", maxSpeed: 4.4, halfW: 18, halfH: 22 } // ~12% slower, wider
+  };
+
+  // ---------------------------------------------------------------------------
+  // Level layout (logical coordinates). One screen, left -> right.
+  // Platforms have a flat collision top.
+  // ---------------------------------------------------------------------------
+  // Each platform: {x, y, w, h} where y is the top surface.
+  const platforms = [
+    { x: 0,   y: 480, w: 210, h: 60 },   // start ground (left)
+    { x: 285, y: 430, w: 130, h: 26 },   // cloud 1
+    { x: 470, y: 380, w: 140, h: 26 },   // cloud 2 (enemy patrols here)
+    { x: 660, y: 430, w: 120, h: 26 },   // cloud 3
+    { x: 815, y: 470, w: 145, h: 70 }    // goal ground (right)
+  ];
+
+  const START = { x: 60, y: 480 - 22 };
+
+  // Coins (Trailhead badges).
+  const coinDefs = [
+    { x: 150, y: 430 },
+    { x: 350, y: 385 },
+    { x: 540, y: 335 },
+    { x: 720, y: 385 },
+    { x: 880, y: 420 }
+  ];
+
+  // Enemy tickets: patrol along a given platform index between its x bounds.
+  const enemyDefs = [
+    { plat: 2, x: 490, w: 30, h: 26, dir: 1, speed: 1.3 },
+    { plat: 3, x: 680, w: 30, h: 26, dir: -1, speed: 1.3 }
+  ];
+
+  // Goal flagpole (far right).
+  const goal = { x: 905, y: 300, h: 170 }; // pole base sits on right ground
+
+  // ---------------------------------------------------------------------------
+  // Mutable game state
+  // ---------------------------------------------------------------------------
+  let state = "title"; // title | playing | win | lose
+  let player, coins, enemies, lives, coinCount, activeChar, invuln, coyote;
+
+  function makePlayer() {
+    return {
+      x: START.x, y: START.y,
+      vx: 0, vy: 0,
+      onGround: false,
+      facing: 1
+    };
+  }
+
+  function resetLevel(keepChar) {
+    player = makePlayer();
+    coins = coinDefs.map(c => ({ x: c.x, y: c.y, got: false, t: Math.random() * Math.PI * 2 }));
+    enemies = enemyDefs.map(e => {
+      const p = platforms[e.plat];
+      return {
+        x: e.x, y: p.y - e.h, w: e.w, h: e.h,
+        dir: e.dir, speed: e.speed,
+        minX: p.x + 4, maxX: p.x + p.w - e.w - 4,
+        alive: true
+      };
+    });
+    invuln = 0;
+    coyote = 0;
+    if (!keepChar) activeChar = "astro";
+  }
+
+  function fullReset() {
+    lives = 3;
+    coinCount = 0;
+    resetLevel(true); // keep chosen character on restart
+  }
+
+  function startGame() {
+    activeChar = "astro";
+    lives = 3;
+    coinCount = 0;
+    resetLevel(false);
+    state = "playing";
+  }
+
+  activeChar = "astro";
+  lives = 3;
+  coinCount = 0;
+  resetLevel(false);
+
+  // ---------------------------------------------------------------------------
+  // On-screen buttons (drawn on canvas; hit-tested in logical space)
+  // ---------------------------------------------------------------------------
+  // Layout: movement cluster bottom-left, action buttons bottom-right.
+  const BTN = {
+    left:  { x: 24,  y: 452, w: 74, h: 64, label: "◀" },
+    right: { x: 108, y: 452, w: 74, h: 64, label: "▶" },
+    jump:  { x: 760, y: 452, w: 84, h: 64, label: "JUMP" },
+    swap:  { x: 856, y: 452, w: 80, h: 64, label: "SWAP" }
+  };
+
+  function pointInBtn(b, x, y) {
+    return x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h;
+  }
+
+  // Track active pointers -> which button, so multi-touch works and release is clean.
+  const activePointers = new Map(); // pointerId -> button key
+
+  function handlePointerDown(x, y, id) {
+    // Overlay states: any tap starts / restarts.
+    if (state === "title") { startGame(); return; }
+    if (state === "win" || state === "lose") {
+      // Restart button hit test
+      if (pointInBtn(restartBtn(), x, y)) { fullReset(); state = "playing"; }
+      return;
+    }
+    // Playing: check buttons.
+    let hit = null;
+    if (pointInBtn(BTN.left, x, y)) hit = "left";
+    else if (pointInBtn(BTN.right, x, y)) hit = "right";
+    else if (pointInBtn(BTN.jump, x, y)) hit = "jump";
+    else if (pointInBtn(BTN.swap, x, y)) hit = "swap";
+    if (!hit) return;
+    activePointers.set(id, hit);
+    applyBtn(hit, true);
+  }
+
+  function handlePointerUp(id) {
+    const hit = activePointers.get(id);
+    if (hit) {
+      applyBtn(hit, false);
+      activePointers.delete(id);
+    }
+  }
+
+  function applyBtn(key, down) {
+    if (key === "left") keyLeft.b = down;
+    else if (key === "right") keyRight.b = down;
+    else if (key === "jump") keyJump.b = down;
+    else if (key === "swap") { if (down) swapChar(); }
+    syncInput();
+  }
+
+  function swapChar() {
+    activeChar = (activeChar === "astro") ? "codey" : "astro";
+    // Keep feet planted: adjust for new half-height (same here) — positions preserved.
+  }
+
+  // Restart button rectangle (used on win/lose overlays).
+  function restartBtn() {
+    return { x: W / 2 - 90, y: 350, w: 180, h: 56 };
+  }
+
+  // Pointer events (covers mouse + touch on modern browsers).
+  canvas.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    const p = toLogical(e.clientX, e.clientY);
+    handlePointerDown(p.x, p.y, e.pointerId);
+  }, { passive: false });
+  canvas.addEventListener("pointerup", (e) => {
+    e.preventDefault();
+    handlePointerUp(e.pointerId);
+  }, { passive: false });
+  canvas.addEventListener("pointercancel", (e) => {
+    handlePointerUp(e.pointerId);
+  });
+  canvas.addEventListener("pointerleave", (e) => {
+    handlePointerUp(e.pointerId);
+  });
+
+  // Touch fallback (in case Pointer Events are unavailable). Guarded to avoid
+  // double-processing when both fire — we only use touch if no pointer support.
+  const hasPointer = "onpointerdown" in window;
+  if (!hasPointer) {
+    canvas.addEventListener("touchstart", (e) => {
+      e.preventDefault();
+      for (const t of e.changedTouches) {
+        const p = toLogical(t.clientX, t.clientY);
+        handlePointerDown(p.x, p.y, t.identifier);
+      }
+    }, { passive: false });
+    canvas.addEventListener("touchend", (e) => {
+      e.preventDefault();
+      for (const t of e.changedTouches) handlePointerUp(t.identifier);
+    }, { passive: false });
+    canvas.addEventListener("touchcancel", (e) => {
+      for (const t of e.changedTouches) handlePointerUp(t.identifier);
+    }, { passive: false });
+    // Mouse fallback for desktops without pointer events.
+    let mouseId = "mouse";
+    canvas.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      const p = toLogical(e.clientX, e.clientY);
+      handlePointerDown(p.x, p.y, mouseId);
+    });
+    window.addEventListener("mouseup", () => handlePointerUp(mouseId));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Keyboard
+  // ---------------------------------------------------------------------------
+  window.addEventListener("keydown", (e) => {
+    const code = e.code;
+    if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Space"].includes(code)) {
+      e.preventDefault();
+    }
+    if (state === "title") {
+      startGame();
+      return;
+    }
+    if (state === "win" || state === "lose") {
+      if (code === "Enter" || code === "Space" || code === "KeyR") {
+        fullReset(); state = "playing";
+      }
+      return;
+    }
+    // Playing
+    if (code === "ArrowLeft") keyLeft.k = true;
+    else if (code === "ArrowRight" || code === "KeyD") keyRight.k = true;
+    else if (code === "Space" || code === "ArrowUp" || code === "KeyW") keyJump.k = true;
+    else if (code === "KeyA") { if (!e.repeat) swapChar(); }
+    syncInput();
+  });
+  window.addEventListener("keyup", (e) => {
+    const code = e.code;
+    if (code === "ArrowLeft") keyLeft.k = false;
+    else if (code === "ArrowRight" || code === "KeyD") keyRight.k = false;
+    else if (code === "Space" || code === "ArrowUp" || code === "KeyW") keyJump.k = false;
+    syncInput();
+  });
+
+  // ---------------------------------------------------------------------------
+  // Physics / update
+  // ---------------------------------------------------------------------------
+  function update() {
+    if (state !== "playing") return;
+
+    const c = CHARS[activeChar];
+
+    // Horizontal movement.
+    if (input.left) { player.vx -= MOVE_ACCEL; player.facing = -1; }
+    if (input.right) { player.vx += MOVE_ACCEL; player.facing = 1; }
+    if (!input.left && !input.right) player.vx *= FRICTION;
+    if (player.vx > c.maxSpeed) player.vx = c.maxSpeed;
+    if (player.vx < -c.maxSpeed) player.vx = -c.maxSpeed;
+    if (Math.abs(player.vx) < 0.05) player.vx = 0;
+
+    // Coyote time bookkeeping.
+    if (player.onGround) coyote = COYOTE_FRAMES;
+    else if (coyote > 0) coyote--;
+
+    // Jump (edge-triggered, allow within coyote window).
+    if (input.jumpPressed) {
+      if (player.onGround || coyote > 0) {
+        player.vy = -JUMP_V;
+        player.onGround = false;
+        coyote = 0;
+      }
+      input.jumpPressed = false;
+    }
+
+    // Gravity.
+    player.vy += GRAVITY;
+    if (player.vy > TERMINAL) player.vy = TERMINAL;
+
+    // Integrate X, resolve horizontal collisions against platform sides.
+    player.x += player.vx;
+    resolveHorizontal(c);
+
+    // Integrate Y, resolve vertical collisions.
+    player.onGround = false;
+    player.y += player.vy;
+    resolveVertical(c);
+
+    // World bounds (left/right walls).
+    if (player.x - c.halfW < 0) { player.x = c.halfW; player.vx = 0; }
+    if (player.x + c.halfW > W) { player.x = W - c.halfW; player.vx = 0; }
+
+    // Fall off bottom -> lose a life.
+    if (player.y - c.halfH > H + 40) {
+      loseLife();
+    }
+
+    // Invulnerability timer.
+    if (invuln > 0) invuln--;
+
+    // Coins.
+    for (const coin of coins) {
+      if (coin.got) continue;
+      coin.t += 0.1;
+      const dx = player.x - coin.x;
+      const dy = player.y - coin.y;
+      if (Math.abs(dx) < c.halfW + 14 && Math.abs(dy) < c.halfH + 14) {
+        coin.got = true;
+        coinCount++;
+      }
+    }
+
+    // Enemies (patrol + collision).
+    for (const en of enemies) {
+      if (!en.alive) continue;
+      en.x += en.dir * en.speed;
+      if (en.x <= en.minX) { en.x = en.minX; en.dir = 1; }
+      if (en.x >= en.maxX) { en.x = en.maxX; en.dir = -1; }
+
+      // AABB overlap between player and enemy.
+      const pLeft = player.x - c.halfW, pRight = player.x + c.halfW;
+      const pTop = player.y - c.halfH, pBottom = player.y + c.halfH;
+      const eLeft = en.x, eRight = en.x + en.w;
+      const eTop = en.y, eBottom = en.y + en.h;
+      const overlap = pRight > eLeft && pLeft < eRight && pBottom > eTop && pTop < eBottom;
+      if (overlap) {
+        // Stomp: player falling and their feet are near the top of the ticket.
+        const falling = player.vy > 0;
+        const feetAbove = (pBottom - player.vy) <= eTop + 8;
+        if (falling && feetAbove) {
+          en.alive = false;
+          player.vy = -JUMP_V * 0.65; // small bounce
+        } else if (invuln === 0) {
+          hitPlayer();
+        }
+      }
+    }
+
+    // Goal (flagpole) — touching the pole wins.
+    if (player.x + c.halfW > goal.x - 6 && player.y + c.halfH > goal.y &&
+        player.y - c.halfH < goal.y + goal.h) {
+      state = "win";
+    }
+  }
+
+  function resolveHorizontal(c) {
+    for (const p of platforms) {
+      if (aabb(player.x - c.halfW, player.y - c.halfH, c.halfW * 2, c.halfH * 2,
+              p.x, p.y, p.w, p.h)) {
+        if (player.vx > 0) {
+          player.x = p.x - c.halfW;
+          player.vx = 0;
+        } else if (player.vx < 0) {
+          player.x = p.x + p.w + c.halfW;
+          player.vx = 0;
+        }
+      }
+    }
+  }
+
+  function resolveVertical(c) {
+    for (const p of platforms) {
+      if (aabb(player.x - c.halfW, player.y - c.halfH, c.halfW * 2, c.halfH * 2,
+              p.x, p.y, p.w, p.h)) {
+        if (player.vy > 0) {
+          // Landing on top.
+          player.y = p.y - c.halfH;
+          player.vy = 0;
+          player.onGround = true;
+        } else if (player.vy < 0) {
+          // Bonk head.
+          player.y = p.y + p.h + c.halfH;
+          player.vy = 0;
+        }
+      }
+    }
+  }
+
+  function aabb(ax, ay, aw, ah, bx, by, bw, bh) {
+    return ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by;
+  }
+
+  function hitPlayer() {
+    lives--;
+    if (lives <= 0) {
+      lives = 0;
+      state = "lose";
+      return;
+    }
+    // Respawn at start with brief invulnerability.
+    const c = CHARS[activeChar];
+    player.x = START.x;
+    player.y = START.y;
+    player.vx = 0;
+    player.vy = 0;
+    invuln = INVULN_FRAMES;
+  }
+
+  function loseLife() {
+    lives--;
+    if (lives <= 0) {
+      lives = 0;
+      state = "lose";
+      return;
+    }
+    player.x = START.x;
+    player.y = START.y;
+    player.vx = 0;
+    player.vy = 0;
+    invuln = INVULN_FRAMES;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Rendering
+  // ---------------------------------------------------------------------------
+  const clouds = [
+    { x: 130, y: 120, r: 34 },
+    { x: 175, y: 100, r: 40 },
+    { x: 220, y: 125, r: 30 },
+    { x: 640, y: 90,  r: 30 },
+    { x: 690, y: 78,  r: 42 },
+    { x: 740, y: 100, r: 28 },
+    { x: 430, y: 170, r: 26 },
+    { x: 470, y: 158, r: 34 }
+  ];
+
+  function drawBackground() {
+    // Vertical gradient: deep blue -> cloud-city blue.
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, "#0a1a4a");
+    g.addColorStop(0.55, "#1e3f8f");
+    g.addColorStop(1, "#5b8fd6");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+
+    // Soft cloud puffs (decorative, background).
+    ctx.save();
+    ctx.globalAlpha = 0.22;
+    ctx.fillStyle = "#ffffff";
+    for (const cl of clouds) {
+      ctx.beginPath();
+      ctx.arc(cl.x, cl.y, cl.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function drawCloudPlatform(p) {
+    // Rounded white cloud blob with a flat collision top.
+    ctx.save();
+    ctx.fillStyle = "#ffffff";
+    ctx.strokeStyle = "rgba(120,150,200,0.35)";
+    ctx.lineWidth = 2;
+    const y = p.y;
+    const bottom = p.y + p.h;
+    // Flat top rectangle body.
+    ctx.beginPath();
+    ctx.moveTo(p.x + 8, y);
+    ctx.lineTo(p.x + p.w - 8, y);
+    ctx.quadraticCurveTo(p.x + p.w, y, p.x + p.w, y + 10);
+    ctx.lineTo(p.x + p.w, bottom - 6);
+    ctx.quadraticCurveTo(p.x + p.w, bottom, p.x + p.w - 8, bottom);
+    ctx.lineTo(p.x + 8, bottom);
+    ctx.quadraticCurveTo(p.x, bottom, p.x, bottom - 6);
+    ctx.lineTo(p.x, y + 10);
+    ctx.quadraticCurveTo(p.x, y, p.x + 8, y);
+    ctx.closePath();
+    ctx.fill();
+    // Puffy under-lobes to sell the cloud look.
+    const lobes = Math.max(2, Math.floor(p.w / 45));
+    for (let i = 0; i < lobes; i++) {
+      const cx = p.x + (i + 0.5) * (p.w / lobes);
+      ctx.beginPath();
+      ctx.arc(cx, bottom - 2, p.w / lobes * 0.55, 0, Math.PI, false);
+      ctx.fill();
+    }
+    // Subtle top highlight line.
+    ctx.strokeStyle = "rgba(90,140,214,0.4)";
+    ctx.beginPath();
+    ctx.moveTo(p.x + 10, y + 1);
+    ctx.lineTo(p.x + p.w - 10, y + 1);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawCoin(coin) {
+    // Trailhead-style badge: rounded hex, gold/orange with lighter center.
+    const bob = Math.sin(coin.t) * 3;
+    const cx = coin.x, cy = coin.y + bob;
+    const r = 13;
+    ctx.save();
+    ctx.translate(cx, cy);
+    // Hex badge.
+    ctx.beginPath();
+    for (let i = 0; i < 6; i++) {
+      const a = Math.PI / 180 * (60 * i - 90);
+      const px = Math.cos(a) * r, py = Math.sin(a) * r;
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    const g = ctx.createLinearGradient(0, -r, 0, r);
+    g.addColorStop(0, "#ffb347");
+    g.addColorStop(1, "#f08a24");
+    ctx.fillStyle = g;
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = "#c96a12";
+    ctx.stroke();
+    // Lighter center.
+    ctx.beginPath();
+    ctx.arc(0, 0, r * 0.45, 0, Math.PI * 2);
+    ctx.fillStyle = "#ffe6b3";
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawEnemy(en) {
+    // Overdue ticket: red rounded rect with white "!".
+    ctx.save();
+    roundRect(en.x, en.y, en.w, en.h, 6);
+    const g = ctx.createLinearGradient(en.x, en.y, en.x, en.y + en.h);
+    g.addColorStop(0, "#ff5a5a");
+    g.addColorStop(1, "#d62828");
+    ctx.fillStyle = g;
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = "#8f1414";
+    ctx.stroke();
+    // "!"
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold 18px sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("!", en.x + en.w / 2, en.y + en.h / 2 + 1);
+    ctx.restore();
+  }
+
+  function drawGoal() {
+    // Flagpole with "LIFTOFF" flag on the far right.
+    ctx.save();
+    // Pole.
+    ctx.fillStyle = "#d7dce6";
+    ctx.fillRect(goal.x - 3, goal.y, 6, goal.h);
+    // Ball on top.
+    ctx.beginPath();
+    ctx.arc(goal.x, goal.y - 2, 7, 0, Math.PI * 2);
+    ctx.fillStyle = "#8fe3ff";
+    ctx.fill();
+    // Flag (teal triangle-ish) with label.
+    ctx.beginPath();
+    ctx.moveTo(goal.x + 3, goal.y + 6);
+    ctx.lineTo(goal.x + 3, goal.y + 40);
+    ctx.lineTo(goal.x - 58, goal.y + 23);
+    ctx.closePath();
+    ctx.fillStyle = "#12b3a6";
+    ctx.fill();
+    ctx.strokeStyle = "#0a7d73";
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold 11px sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("LIFTOFF", goal.x - 24, goal.y + 23);
+    ctx.restore();
+  }
+
+  function roundRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  // Astro Nomical — a tanuki (raccoon dog) in a spacesuit. NOT human.
+  function drawAstro(x, y, facing) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(facing, 1); // flip horizontally by facing
+    // Backpack / jetpack on the back (behind body).
+    ctx.fillStyle = "#c7ccd6";
+    roundRect(-20, -6, 12, 26, 3); ctx.fill();
+    ctx.fillStyle = "#8f96a3";
+    roundRect(-19, 16, 10, 6, 2); ctx.fill(); // nozzle
+    // Space suit body (white).
+    ctx.fillStyle = "#f4f6fb";
+    roundRect(-13, -8, 26, 30, 8); ctx.fill();
+    ctx.strokeStyle = "#c3c9d6";
+    ctx.lineWidth = 1.5;
+    roundRect(-13, -8, 26, 30, 8); ctx.stroke();
+    // Teal chest control panel.
+    ctx.fillStyle = "#14b8a6";
+    roundRect(-6, 2, 12, 8, 2); ctx.fill();
+    // Legs.
+    ctx.fillStyle = "#e8ebf2";
+    roundRect(-11, 20, 9, 8, 3); ctx.fill();
+    roundRect(2, 20, 9, 8, 3); ctx.fill();
+    // Tanuki head (round cream/tan face).
+    ctx.fillStyle = "#e8cfa6";
+    ctx.beginPath();
+    ctx.arc(0, -20, 15, 0, Math.PI * 2);
+    ctx.fill();
+    // Ears (small rounded, poking up, visible with helmet).
+    ctx.fillStyle = "#5b4636";
+    ctx.beginPath(); ctx.arc(-9, -33, 5, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(9, -33, 5, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#caa679";
+    ctx.beginPath(); ctx.arc(-9, -33, 2.4, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(9, -33, 2.4, 0, Math.PI * 2); ctx.fill();
+    // Dark mask band across the eyes (tanuki marking).
+    ctx.fillStyle = "#4a3a2c";
+    ctx.beginPath();
+    ctx.ellipse(-6, -22, 5, 4.2, 0, 0, Math.PI * 2);
+    ctx.ellipse(6, -22, 5, 4.2, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // Eyes.
+    ctx.fillStyle = "#ffffff";
+    ctx.beginPath(); ctx.arc(-6, -22, 2.4, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(6, -22, 2.4, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#1a1a1a";
+    ctx.beginPath(); ctx.arc(-5, -22, 1.2, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(7, -22, 1.2, 0, Math.PI * 2); ctx.fill();
+    // Snout / nose.
+    ctx.fillStyle = "#3a2c22";
+    ctx.beginPath(); ctx.arc(0, -15, 2.2, 0, Math.PI * 2); ctx.fill();
+    // Clear helmet with teal visor ring.
+    ctx.strokeStyle = "#16c0b0";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(0, -20, 19, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.strokeStyle = "rgba(200,240,255,0.5)";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(0, -20, 17, Math.PI * 1.1, Math.PI * 1.5);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Codey the Bear — big friendly brown bear with a tan vest, waving paw.
+  function drawCodey(x, y, facing) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(facing, 1);
+    // Body (brown).
+    ctx.fillStyle = "#8a5a34";
+    roundRect(-16, -6, 32, 30, 10); ctx.fill();
+    ctx.strokeStyle = "#5e3c20";
+    ctx.lineWidth = 1.5;
+    roundRect(-16, -6, 32, 30, 10); ctx.stroke();
+    // Tan utility vest over the body.
+    ctx.fillStyle = "#d9b877";
+    ctx.beginPath();
+    ctx.moveTo(-13, -4);
+    ctx.lineTo(-4, -4);
+    ctx.lineTo(-2, 20);
+    ctx.lineTo(-13, 20);
+    ctx.closePath();
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(13, -4);
+    ctx.lineTo(4, -4);
+    ctx.lineTo(2, 20);
+    ctx.lineTo(13, 20);
+    ctx.closePath();
+    ctx.fill();
+    // Legs.
+    ctx.fillStyle = "#7a4e2c";
+    roundRect(-13, 22, 10, 8, 3); ctx.fill();
+    roundRect(3, 22, 10, 8, 3); ctx.fill();
+    // Raised waving paw (front).
+    ctx.fillStyle = "#8a5a34";
+    ctx.beginPath();
+    ctx.arc(17, -12, 6, 0, Math.PI * 2);
+    ctx.fill();
+    // Head (brown).
+    ctx.fillStyle = "#8a5a34";
+    ctx.beginPath();
+    ctx.arc(0, -18, 16, 0, Math.PI * 2);
+    ctx.fill();
+    // Ears (small round).
+    ctx.beginPath(); ctx.arc(-11, -30, 6, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(11, -30, 6, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#c98f5a";
+    ctx.beginPath(); ctx.arc(-11, -30, 3, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(11, -30, 3, 0, Math.PI * 2); ctx.fill();
+    // Cream muzzle.
+    ctx.fillStyle = "#f0dcb8";
+    ctx.beginPath();
+    ctx.ellipse(0, -12, 9, 7, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // Nose.
+    ctx.fillStyle = "#3a2418";
+    ctx.beginPath();
+    ctx.arc(0, -14, 2.6, 0, Math.PI * 2);
+    ctx.fill();
+    // Eyes.
+    ctx.fillStyle = "#1a1a1a";
+    ctx.beginPath(); ctx.arc(-6, -21, 2.2, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(6, -21, 2.2, 0, Math.PI * 2); ctx.fill();
+    // Smile.
+    ctx.strokeStyle = "#3a2418";
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.arc(0, -12, 4, 0.15 * Math.PI, 0.85 * Math.PI);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawPlayer() {
+    // Flicker while invulnerable.
+    if (invuln > 0 && Math.floor(invuln / 5) % 2 === 0) return;
+    if (activeChar === "astro") drawAstro(player.x, player.y, player.facing);
+    else drawCodey(player.x, player.y, player.facing);
+  }
+
+  function drawHUD() {
+    ctx.save();
+    // Panel.
+    ctx.fillStyle = "rgba(6, 12, 40, 0.55)";
+    roundRect(14, 12, 300, 40, 10); ctx.fill();
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold 16px sans-serif";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText(CHARS[activeChar].name, 28, 32);
+    // Coin badge icon + count.
+    ctx.fillStyle = "#ffb347";
+    ctx.beginPath();
+    for (let i = 0; i < 6; i++) {
+      const a = Math.PI / 180 * (60 * i - 90);
+      const px = 150 + Math.cos(a) * 8, py = 32 + Math.sin(a) * 8;
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText("x " + coinCount, 165, 32);
+    // Lives as hearts.
+    ctx.fillText("Lives:", 220, 32);
+    for (let i = 0; i < lives; i++) {
+      drawHeart(272 + i * 16, 32, 5);
+    }
+    ctx.restore();
+  }
+
+  function drawHeart(cx, cy, s) {
+    ctx.save();
+    ctx.fillStyle = "#ff5a7a";
+    ctx.beginPath();
+    ctx.moveTo(cx, cy + s * 0.9);
+    ctx.bezierCurveTo(cx - s * 1.5, cy - s * 0.4, cx - s * 0.6, cy - s * 1.4, cx, cy - s * 0.4);
+    ctx.bezierCurveTo(cx + s * 0.6, cy - s * 1.4, cx + s * 1.5, cy - s * 0.4, cx, cy + s * 0.9);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawButton(b, active) {
+    ctx.save();
+    ctx.globalAlpha = 0.85;
+    roundRect(b.x, b.y, b.w, b.h, 12);
+    ctx.fillStyle = active ? "rgba(20,184,166,0.85)" : "rgba(255,255,255,0.16)";
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = "rgba(255,255,255,0.5)";
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold 20px sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(b.label, b.x + b.w / 2, b.y + b.h / 2 + 1);
+    ctx.restore();
+  }
+
+  function drawControls() {
+    drawButton(BTN.left, input.left);
+    drawButton(BTN.right, input.right);
+    drawButton(BTN.jump, input.jump);
+    drawButton(BTN.swap, false);
+  }
+
+  function drawTitleOverlay() {
+    ctx.save();
+    ctx.fillStyle = "rgba(4, 8, 30, 0.82)";
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    // Big title.
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold 64px sans-serif";
+    ctx.fillText("Click here to play", W / 2, H / 2 - 60);
+    // Control hints.
+    ctx.fillStyle = "#bcd3ff";
+    ctx.font = "18px sans-serif";
+    ctx.fillText("Move: Arrows / D  •  Jump: Space / Up / W  •  Swap: A  •  or use the on-screen buttons", W / 2, H / 2 + 4);
+    ctx.fillText("Collect Trailhead badges, dodge overdue tickets, reach the LIFTOFF flag.", W / 2, H / 2 + 34);
+    // Wink line.
+    ctx.fillStyle = "#8fe3d8";
+    ctx.font = "italic 16px sans-serif";
+    ctx.fillText("Codey's favorite trail: Develop Apps for Slack", W / 2, H / 2 + 78);
+    // Small preview of the duo.
+    drawAstro(W / 2 - 60, H / 2 - 150, 1);
+    drawCodey(W / 2 + 60, H / 2 - 150, -1);
+    ctx.restore();
+  }
+
+  function drawEndOverlay(win) {
+    ctx.save();
+    ctx.fillStyle = win ? "rgba(6, 40, 30, 0.85)" : "rgba(40, 8, 12, 0.85)";
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold 52px sans-serif";
+    ctx.fillText(win ? "LIFTOFF!" : "Game Over", W / 2, 180);
+    ctx.font = "22px sans-serif";
+    ctx.fillStyle = win ? "#bff5e6" : "#ffc9cf";
+    if (win) {
+      ctx.fillText("Screenshot this and drop it in the channel", W / 2, 250);
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "18px sans-serif";
+      ctx.fillText("Badges collected: " + coinCount + " of " + coins.length, W / 2, 290);
+    } else {
+      ctx.fillText("Out of lives. Give it another go!", W / 2, 250);
+    }
+    // Restart button.
+    const rb = restartBtn();
+    roundRect(rb.x, rb.y, rb.w, rb.h, 12);
+    ctx.fillStyle = "rgba(20,184,166,0.9)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255,255,255,0.6)";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold 22px sans-serif";
+    ctx.fillText("Restart", W / 2, rb.y + rb.h / 2 + 1);
+    ctx.restore();
+  }
+
+  function render() {
+    // Clear whole backing store (transform-aware clear).
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.restore();
+
+    drawBackground();
+    for (const p of platforms) drawCloudPlatform(p);
+    drawGoal();
+    for (const coin of coins) if (!coin.got) drawCoin(coin);
+    for (const en of enemies) if (en.alive) drawEnemy(en);
+    drawPlayer();
+    drawHUD();
+
+    if (state === "playing") drawControls();
+    if (state === "title") drawTitleOverlay();
+    if (state === "win") drawEndOverlay(true);
+    if (state === "lose") drawEndOverlay(false);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Fixed-timestep game loop
+  // ---------------------------------------------------------------------------
+  const STEP = 1000 / 60; // ms per physics step
+  let last = performance.now();
+  let acc = 0;
+
+  function frame(now) {
+    let dt = now - last;
+    last = now;
+    if (dt > 250) dt = 250; // clamp big pauses (tab switch)
+    acc += dt;
+    let steps = 0;
+    while (acc >= STEP && steps < 5) {
+      update();
+      acc -= STEP;
+      steps++;
+    }
+    render();
+    requestAnimationFrame(frame);
+  }
+
+  // Kick off.
+  resize();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
